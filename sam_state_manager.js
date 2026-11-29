@@ -74,6 +74,7 @@ $((() => {
     // Default Settings
     const DEFAULT_SETTINGS = {
         data_enable: true,
+		ui_theme: 'dark',
         update_mode: 'merged',
         independent_update: {
             connection_profile_id: '',
@@ -177,7 +178,10 @@ $((() => {
         activeTab: 'SUMMARY',
         selectedFuncIndex: -1,
         selectedPresetIndex: -1,
-        selectedRegexIndex: -1
+        selectedRegexIndex: -1,
+        // 铺满网页（最大化）状态与还原前的窗口几何信息
+        maximized: false,
+        maximizeRestoreRect: null
     };
 
     window[INSTANCE_KEY] = {
@@ -1815,7 +1819,7 @@ $((() => {
     }
 
     function Tn(leftTarget, topTarget, saveState) {
-        if (!k.widget) return;
+        if (!k.widget || UI_STATE.maximized) return; // 铺满网页时不参与位置/边界计算
         const fabSize = UI_STATE.fabSizePx;
         const width = UI_STATE.panelOpen ? (k.widget.offsetWidth || 800) : fabSize;
         const height = UI_STATE.panelOpen ? (k.widget.offsetHeight || 600) : fabSize;
@@ -1832,8 +1836,34 @@ $((() => {
         if (saveState) { UI_STATE.uiLeft = safeLeft; UI_STATE.uiTop = safeTop; }
     }
 
-    function An() { if (!k.widget) return; const rect = k.widget.getBoundingClientRect(); Tn(rect.left, rect.top, false); }
-    function En() { if (!k.widget) return; const rect = k.widget.getBoundingClientRect(); UI_STATE.uiLeft = rect.left; UI_STATE.uiTop = rect.top; }
+    function An() { if (!k.widget || UI_STATE.maximized) return; const rect = k.widget.getBoundingClientRect(); Tn(rect.left, rect.top, false); }
+    function En() { if (!k.widget || UI_STATE.maximized) return; const rect = k.widget.getBoundingClientRect(); UI_STATE.uiLeft = rect.left; UI_STATE.uiTop = rect.top; }
+
+    // 铺满整个视口 / 还原到之前的尺寸和位置
+    function toggleMaximize(force) {
+        if (!k.widget || !k.panel) return;
+        const next = typeof force === "boolean" ? force : !UI_STATE.maximized;
+        if (next === UI_STATE.maximized) return;
+
+        if (next) {
+            const rect = k.widget.getBoundingClientRect();
+            UI_STATE.maximizeRestoreRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+            UI_STATE.uiLeft = rect.left;
+            UI_STATE.uiTop = rect.top;
+            UI_STATE.maximized = true;
+            k.widget.classList.add("sam_maximized");
+        } else {
+            UI_STATE.maximized = false;
+            k.widget.classList.remove("sam_maximized");
+            const r = UI_STATE.maximizeRestoreRect;
+            if (r) {
+                Tn(r.left, r.top, true);
+                UI_STATE.maximizeRestoreRect = null;
+            }
+        }
+        const btn = k.widget.querySelector("#sam_btn_maximize");
+        if (btn) btn.textContent = UI_STATE.maximized ? "❐ 恢复" : "⛶ 全屏";
+    }
 
     function escapeHtml(value) {
         return String(value ?? '').replace(/[&<>"']/g, character => ({
@@ -1841,58 +1871,127 @@ $((() => {
         })[character]);
     }
   
-    function Nn() {
+	function Nn() {
         if (!v.head) return;
         if (v.getElementById(STYLE_ID)) v.getElementById(STYLE_ID).remove();
         const styleNode = v.createElement("style");
         styleNode.id = STYLE_ID;
         styleNode.textContent = `
-          #${WIDGET_ID} { position: fixed; z-index: 99997; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; user-select: none; }
+          /* 1. 默认深色主题变量 */
+          #${WIDGET_ID} {
+            position: fixed; z-index: 99997; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; user-select: none;
+            color-scheme: dark;
+            --sam-bg-panel: #1e1e1e;
+            --sam-bg-header: #252526;
+            --sam-bg-tabs: #2d2d2d;
+            --sam-bg-hover: #333333;
+            --sam-bg-active-item: #37373d;
+            --sam-bg-input: #2d2d2d;
+            --sam-bg-editor: #151515;
+            --sam-bg-btn-sec: #3c3c3c;
+            --sam-bg-btn-sec-hover: #4c4c4c;
+            --sam-border: #333333;
+            --sam-border-input: #3e3e3e;
+            --sam-text-main: #dddddd;
+            --sam-text-muted: #aaaaaa;
+            --sam-text-dim: #777777;
+            --sam-text-input: #eeeeee;
+            --sam-text-code: #dcdcaa;
+            --sam-accent: #4a6fa5;
+            --sam-primary: #0e639c;
+            --sam-primary-hover: #1177bb;
+          }
+
+          /* 2. 浅色主题变量覆盖 */
+          #${WIDGET_ID}[data-theme="light"] {
+            color-scheme: light;
+            --sam-bg-panel: #ffffff;
+            --sam-bg-header: #f3f4f6;
+            --sam-bg-tabs: #e5e7eb;
+            --sam-bg-hover: #e2e8f0;
+            --sam-bg-active-item: #dbeafe;
+            --sam-bg-input: #ffffff;
+            --sam-bg-editor: #f8fafc;
+            --sam-bg-btn-sec: #e5e7eb;
+            --sam-bg-btn-sec-hover: #d1d5db;
+            --sam-border: #d1d5db;
+            --sam-border-input: #cbd5e1;
+            --sam-text-main: #1f2937;
+            --sam-text-muted: #4b5563;
+            --sam-text-dim: #6b7280;
+            --sam-text-input: #111827;
+            --sam-text-code: #1e293b;
+            --sam-accent: #2563eb;
+            --sam-primary: #2563eb;
+            --sam-primary-hover: #1d4ed8;
+          }
+
+          /* 3. 组件样式（全部引用变量并隔离酒馆全局样式） */
           #${WIDGET_ID} .th-asr-fab { width: 48px; height: 48px; border: none; border-radius: 14px; cursor: pointer; color: white; background: linear-gradient(135deg, #0f766e, #0f172a); box-shadow: 0 8px 20px rgba(0,0,0,0.4); display: flex; align-items: center; justify-content: center; touch-action: none; transition: transform 0.16s ease, box-shadow 0.16s ease; }
+		  #${WIDGET_ID} .th-asr-fab[hidden] { display: none !important; }
           #${WIDGET_ID} .th-asr-fab:hover { transform: translateY(-1px) scale(1.02); box-shadow: 0 10px 24px rgba(0,0,0,0.5); }
-          #${WIDGET_ID} .th-asr-panel { margin-top: 10px; width: 95vw; height: 95vh; border-radius: 8px; background: #1e1e1e; border: 1px solid #333; box-shadow: 0 16px 36px rgba(0,0,0,0.6); display: flex; flex-direction: column; overflow: hidden; color: #ddd; }
+          #${WIDGET_ID} .th-asr-panel {margin-top: 0;  width: min(1200px, 95vw);  height: calc(100vh - 24px);  height: calc(100dvh - 24px);  max-height: calc(100dvh - 24px);  border-radius: 8px;  background: var(--sam-bg-panel);  border: 1px solid var(--sam-border);  box-shadow: 0 16px 36px rgba(0,0,0,0.35);  display: flex;  flex-direction: column;  overflow: hidden;  color: var(--sam-text-main);}
           #${WIDGET_ID} .th-asr-panel[hidden] { display: none !important; }
-          .sam_modal_header { background: #252526; padding: 10px 15px; display: flex; justify-content: space-between; align-items: center; cursor: move; border-bottom: 1px solid #333; user-select: none; touch-action: none; }
-          .sam_header_title { font-weight: bold; font-size: 14px; } .sam_brand { color: #4a6fa5; } .sam_version { font-size: 10px; color: #666; }
-          .sam_close_icon { background: none; border: none; color: #888; cursor: pointer; font-size: 16px; } .sam_close_icon:hover { color: #fff; }
-          .sam_tabs { display: flex; background: #2d2d2d; border-bottom: 1px solid #333; flex-shrink:0; }
-          .sam_tab { background: transparent; border: none; color: #888; padding: 10px 20px; cursor: pointer; font-size: 12px; border-right: 1px solid #333; transition: all 0.2s; }
-          .sam_tab:hover { background: #333; color: #ccc; } .sam_tab.active { background: #1e1e1e; color: #4a6fa5; font-weight: bold; border-top: 2px solid #4a6fa5; }
-          .sam_content_area { flex: 1; overflow:hidden; display:flex; flex-direction: column; }
-          .sam_content_area > * { flex: 1; overflow-y: auto; padding: 15px; box-sizing: border-box; }
-          .sam_modal_footer { height: 40px; background: #252526; border-top: 1px solid #333; display: flex; justify-content: space-between; align-items: center; padding: 0 15px; flex-shrink:0;}
-          .sam_deps_bar { display: flex; gap: 8px; margin-left: 15px; border-left: 1px solid #444; padding-left: 15px; }
-          .sam_dep_indicator { display: inline-flex; align-items: center; }
-          .sam_dep_dot { width: 8px; height: 8px; border-radius: 50%; }
-          .sam_dep_dot.green { background: #5cb85c; box-shadow: 0 0 4px #5cb85c; }
-          .sam_dep_dot.red { background: #d9534f; box-shadow: 0 0 4px #d9534f; }
-          .sam_status_bar { font-size: 11px; color: #666; } .sam_actions { display: flex; gap: 10px; }
-          .sam_btn { padding: 6px 14px; border: none; font-size: 12px; cursor: pointer; border-radius: 2px; }
-          .sam_btn_secondary { background: #3c3c3c; color: #ccc; } .sam_btn_secondary:hover { background: #4c4c4c; }
-          .sam_btn_primary { background: #0e639c; color: white; } .sam_btn_primary:hover { background: #1177bb; }
-          .sam_btn_small { background: #3c3c3c; border: none; color: white; width: 20px; height: 20px; cursor: pointer; border-radius: 3px; }
-          .sam_form_row { margin-bottom: 15px; } .sam_form_grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; }
-          .sam_label { display: block; margin-bottom: 5px; font-size: 11px; color: #aaa; }
-          .sam_input, .sam_select { width: 100%; background: #2d2d2d; border: 1px solid #3e3e3e; color: white; padding: 6px; font-size: 12px; box-sizing: border-box; }
-          .sam_textarea { width: 100%; min-height: 80px; background: #151515; border: 1px solid #333; color: #ccc; font-family: monospace; padding: 10px; box-sizing: border-box; resize: vertical; }
-          .sam_code_editor { height: 100%; width: 100%; background: #151515; color: #dcdcaa; border: 1px solid #333; padding: 10px; font-family: 'Consolas', monospace; box-sizing: border-box; flex: 1; resize: none; }
-          .sam_split { display: flex; height: 100%; gap: 15px; overflow: hidden;}
-          .sam_sidebar { width: 220px; background: #252526; border: 1px solid #333; display: flex; flex-direction: column; flex-shrink:0; }
-          .sam_sidebar_header { padding: 10px; border-bottom: 1px solid #333; display: flex; justify-content: space-between; align-items:center; font-size: 12px; font-weight: bold; }
-          .sam_list { list-style: none; padding: 0; margin: 0; overflow-y: auto; flex:1; }
-          .sam_list li { padding: 8px 10px; cursor: pointer; font-size: 12px; border-bottom: 1px solid #2a2a2a; display: flex; justify-content: space-between; }
-          .sam_list li:hover { background: #2a2a2a; } .sam_list li.active { background: #37373d; color: white; }
-          .sam_detail { flex: 1; overflow-y: auto; background: #1e1e1e; border: 1px solid #333; padding: 15px; box-sizing: border-box;}
-          .sam_delete_icon { color: #666; font-weight: bold; cursor:pointer; } .sam_delete_icon:hover { color: #f86c6b; }
-          .sam_toggle { cursor: pointer; display: inline-block; vertical-align: middle; }
-          .sam_toggle_track { width: 36px; height: 18px; background: #333; border-radius: 9px; position: relative; transition: background 0.2s; }
-          .sam_toggle_track.on { background: #4a6fa5; }
-          .sam_toggle_thumb { width: 14px; height: 14px; background: white; border-radius: 50%; position: absolute; top: 2px; left: 2px; transition: left 0.2s; }
-          .sam_toggle_track.on .sam_toggle_thumb { left: 20px; }
-          .sam_summary_display { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 15px; }
-          .sam_summary_box { background: #252526; border: 1px solid #333; padding: 10px; border-radius: 4px; display: flex; flex-direction: column; }
-          .sam_summary_box h4 { margin:0 0 10px 0; font-size: 12px; color:#888; border-bottom:1px solid #333; padding-bottom:5px; }
-          .sam_summary_box textarea { min-height: 120px; }
+          #${WIDGET_ID} .sam_modal_header { background: var(--sam-bg-header); padding: 10px 15px; display: flex; justify-content: space-between; align-items: center; cursor: move; border-bottom: 1px solid var(--sam-border); user-select: none; touch-action: none; }
+          #${WIDGET_ID} .sam_header_title { font-weight: bold; font-size: 14px; color: var(--sam-text-main); }
+          #${WIDGET_ID} .sam_brand { color: var(--sam-accent); }
+          #${WIDGET_ID} .sam_version { font-size: 10px; color: var(--sam-text-dim); }
+          #${WIDGET_ID} .sam_header_actions { display: flex; align-items: center; gap: 10px; }
+          #${WIDGET_ID} .sam_theme_btn { background: var(--sam-bg-btn-sec); border: 1px solid var(--sam-border-input); color: var(--sam-text-main); border-radius: 4px; padding: 3px 8px; font-size: 11px; cursor: pointer; }
+          #${WIDGET_ID} .sam_theme_btn:hover { background: var(--sam-bg-btn-sec-hover); }
+          #${WIDGET_ID}.sam_maximized { left: 0 !important; top: 0 !important; right: 0 !important; bottom: 0 !important; width: auto !important; height: auto !important; }
+          #${WIDGET_ID}.sam_maximized .th-asr-panel { width: 100% !important; height: 100% !important; max-height: none !important; border-radius: 0 !important; border: none !important; box-shadow: none !important; }
+          #${WIDGET_ID}.sam_maximized .sam_modal_header { cursor: default; }
+          #${WIDGET_ID} .sam_close_icon { background: none; border: none; color: var(--sam-text-muted); cursor: pointer; font-size: 16px; }
+          #${WIDGET_ID} .sam_close_icon:hover { color: var(--sam-text-main); }
+          #${WIDGET_ID} .sam_tabs { display: flex; background: var(--sam-bg-tabs); border-bottom: 1px solid var(--sam-border); flex-shrink:0; }
+          #${WIDGET_ID} .sam_tab { background: transparent; border: none; color: var(--sam-text-muted); padding: 10px 20px; cursor: pointer; font-size: 12px; border-right: 1px solid var(--sam-border); transition: all 0.2s; }
+          #${WIDGET_ID} .sam_tab:hover { background: var(--sam-bg-hover); color: var(--sam-text-main); }
+          #${WIDGET_ID} .sam_tab.active { background: var(--sam-bg-panel); color: var(--sam-accent); font-weight: bold; border-top: 2px solid var(--sam-accent); }
+          #${WIDGET_ID} .sam_content_area { flex: 1; overflow:hidden; display:flex; flex-direction: column; }
+          #${WIDGET_ID} .sam_content_area > * { flex: 1; overflow-y: auto; padding: 15px; box-sizing: border-box; }
+          #${WIDGET_ID} .sam_content_area h3, #${WIDGET_ID} .sam_content_area h4 { color: var(--sam-text-main); border-color: var(--sam-border) !important; }
+          #${WIDGET_ID} .sam_modal_footer { height: 40px; background: var(--sam-bg-header); border-top: 1px solid var(--sam-border); display: flex; justify-content: space-between; align-items: center; padding: 0 15px; flex-shrink:0;}
+          #${WIDGET_ID} .sam_deps_bar { display: flex; gap: 8px; margin-left: 15px; border-left: 1px solid var(--sam-border); padding-left: 15px; }
+          #${WIDGET_ID} .sam_dep_indicator { display: inline-flex; align-items: center; }
+          #${WIDGET_ID} .sam_dep_dot { width: 8px; height: 8px; border-radius: 50%; }
+          #${WIDGET_ID} .sam_dep_dot.green { background: #5cb85c; box-shadow: 0 0 4px #5cb85c; }
+          #${WIDGET_ID} .sam_dep_dot.red { background: #d9534f; box-shadow: 0 0 4px #d9534f; }
+          #${WIDGET_ID} .sam_status_bar { font-size: 11px; color: var(--sam-text-dim); }
+          #${WIDGET_ID} .sam_actions { display: flex; gap: 10px; }
+          #${WIDGET_ID} .sam_btn { padding: 6px 14px; border: none; font-size: 12px; cursor: pointer; border-radius: 4px; }
+          #${WIDGET_ID} .sam_btn:disabled { opacity: 0.5; cursor: not-allowed; }
+          #${WIDGET_ID} .sam_btn_secondary { background: var(--sam-bg-btn-sec); color: var(--sam-text-main); }
+          #${WIDGET_ID} .sam_btn_secondary:hover:not(:disabled) { background: var(--sam-bg-btn-sec-hover); }
+          #${WIDGET_ID} .sam_btn_primary { background: var(--sam-primary); color: white; }
+          #${WIDGET_ID} .sam_btn_primary:hover:not(:disabled) { background: var(--sam-primary-hover); }
+          #${WIDGET_ID} .sam_btn_small { background: var(--sam-bg-btn-sec); border: none; color: var(--sam-text-main); padding: 2px 6px; min-width: 20px; height: 20px; cursor: pointer; border-radius: 3px; }
+          #${WIDGET_ID} .sam_form_row { margin-bottom: 15px; }
+          #${WIDGET_ID} .sam_form_grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; }
+          #${WIDGET_ID} .sam_label { display: block; margin-bottom: 5px; font-size: 11px; color: var(--sam-text-muted); }
+          #${WIDGET_ID} .sam_input, #${WIDGET_ID} .sam_select { width: 100% !important; background-color: var(--sam-bg-input) !important; background-image: none !important; border: 1px solid var(--sam-border-input) !important; color: var(--sam-text-input) !important; padding: 6px !important; font-size: 12px !important; box-sizing: border-box !important; border-radius: 4px; }
+          #${WIDGET_ID} .sam_select option { background-color: var(--sam-bg-input) !important; color: var(--sam-text-input) !important; }
+          #${WIDGET_ID} .sam_textarea { width: 100% !important; min-height: 80px; background-color: var(--sam-bg-editor) !important; border: 1px solid var(--sam-border-input) !important; color: var(--sam-text-input) !important; font-family: monospace; padding: 10px; box-sizing: border-box; resize: vertical; border-radius: 4px; }
+          #${WIDGET_ID} .sam_code_editor { height: 100%; width: 100% !important; background-color: var(--sam-bg-editor) !important; color: var(--sam-text-code) !important; border: 1px solid var(--sam-border-input) !important; padding: 10px; font-family: 'Consolas', monospace; box-sizing: border-box; flex: 1; resize: none; border-radius: 4px; }
+          #${WIDGET_ID} .sam_split { display: flex; height: 100%; gap: 15px; overflow: hidden;}
+          #${WIDGET_ID} .sam_sidebar { width: 220px; background: var(--sam-bg-header); border: 1px solid var(--sam-border); display: flex; flex-direction: column; flex-shrink:0; border-radius: 4px; }
+          #${WIDGET_ID} .sam_sidebar_header { padding: 10px; border-bottom: 1px solid var(--sam-border); display: flex; justify-content: space-between; align-items:center; font-size: 12px; font-weight: bold; color: var(--sam-text-main); }
+          #${WIDGET_ID} .sam_list { list-style: none; padding: 0; margin: 0; overflow-y: auto; flex:1; }
+          #${WIDGET_ID} .sam_list li { padding: 8px 10px; cursor: pointer; font-size: 12px; border-bottom: 1px solid var(--sam-border); display: flex; justify-content: space-between; color: var(--sam-text-main); }
+          #${WIDGET_ID} .sam_list li:hover { background: var(--sam-bg-hover); }
+          #${WIDGET_ID} .sam_list li.active { background: var(--sam-bg-active-item); color: var(--sam-accent); font-weight: bold; }
+          #${WIDGET_ID} .sam_detail { flex: 1; overflow-y: auto; background: var(--sam-bg-panel); border: 1px solid var(--sam-border); padding: 15px; box-sizing: border-box; border-radius: 4px; }
+          #${WIDGET_ID} .sam_delete_icon { color: var(--sam-text-dim); font-weight: bold; cursor:pointer; }
+          #${WIDGET_ID} .sam_delete_icon:hover { color: #f86c6b; }
+          #${WIDGET_ID} .sam_toggle { cursor: pointer; display: inline-block; vertical-align: middle; }
+          #${WIDGET_ID} .sam_toggle_track { width: 36px; height: 18px; background: var(--sam-border-input); border-radius: 9px; position: relative; transition: background 0.2s; }
+          #${WIDGET_ID} .sam_toggle_track.on { background: var(--sam-accent); }
+          #${WIDGET_ID} .sam_toggle_thumb { width: 14px; height: 14px; background: white; border-radius: 50%; position: absolute; top: 2px; left: 2px; transition: left 0.2s; }
+          #${WIDGET_ID} .sam_toggle_track.on .sam_toggle_thumb { left: 20px; }
+          #${WIDGET_ID} .sam_summary_display { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 15px; }
+          #${WIDGET_ID} .sam_summary_box { background: var(--sam-bg-header); border: 1px solid var(--sam-border); padding: 10px; border-radius: 4px; display: flex; flex-direction: column; }
+          #${WIDGET_ID} .sam_summary_box h4 { margin:0 0 10px 0; font-size: 12px; color: var(--sam-text-muted); border-bottom:1px solid var(--sam-border); padding-bottom:5px; }
+          #${WIDGET_ID} .sam_summary_box textarea { min-height: 120px; }
         `;
         v.head.appendChild(styleNode);
     }
@@ -2353,14 +2452,24 @@ $((() => {
         }
     }
   
-    function togglePanel(open, initial = false) {
-        if (!k.panel) return;
-        if (UI_STATE.panelOpen === open && !initial) return;
-        UI_STATE.panelOpen = open;
-        k.panel.hidden = !open;
-        if (open) { renderTabContent(); }
-        An();
-    }
+	function togglePanel(open, initial = false) {
+		if (!k.panel) return;
+		if (UI_STATE.panelOpen === open && !initial) return;
+		// 关闭面板时若处于铺满状态，先还原，避免全屏容器遮挡网页
+		if (!open && UI_STATE.maximized) toggleMaximize(false);
+		UI_STATE.panelOpen = open;
+		k.panel.hidden = !open;
+		if (k.fab) k.fab.hidden = open;
+		if (open) {
+			renderTabContent();
+			// 展开时强制按当前面板实际高度重新对齐边界，避免停留在悬浮球的 120px 高度处
+			requestAnimationFrame(() => An());
+		} else if (UI_STATE.uiLeft !== null && UI_STATE.uiTop !== null) {
+			// 关闭时恢复悬浮球原来的位置
+			Tn(UI_STATE.uiLeft, UI_STATE.uiTop, false);
+		}
+		An();
+	}
 
     function setupWatchdog() {
         if (!v.body) return;
@@ -2438,16 +2547,22 @@ $((() => {
         try {
             if (!v.body) return false;
             if (v.getElementById(WIDGET_ID)) v.getElementById(WIDGET_ID).remove();
-            
+            UI_STATE.maximized = false;
+            UI_STATE.maximizeRestoreRect = null;
+
             const c = v.createElement("div"); c.id = WIDGET_ID;
             c.innerHTML = `
               <button class="th-asr-fab" title="${APP_NAME}">
                 <svg viewBox="0 0 24 24" width="28" height="28" stroke="currentColor" stroke-width="2" fill="none"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
               </button>
               <div class="th-asr-panel" hidden>
-                <div class="sam_modal_header">
+				<div class="sam_modal_header">
                   <div class="sam_header_title"><span class="sam_brand">SAM</span> 管理器 <span class="sam_version">v${SCRIPT_VERSION}</span></div>
-                  <button class="sam_close_icon" id="sam_btn_close">✕</button>
+                  <div class="sam_header_actions">
+                    <button class="sam_theme_btn" id="sam_btn_theme" title="切换深色/浅色主题">☀️ 浅色</button>
+                    <button class="sam_theme_btn" id="sam_btn_maximize" title="铺满网页 / 恢复原大小">⛶ 全屏</button>
+                    <button class="sam_close_icon" id="sam_btn_close">✕</button>
+                  </div>
                 </div>
                 <div class="sam_tabs">
                     <button class="sam_tab active" data-tab="SUMMARY">摘要</button>
@@ -2482,6 +2597,21 @@ $((() => {
             
             add_event_listener(k.fab, "click", () => { if ("1" !== k.widget?.dataset?.dragging) { togglePanel(!UI_STATE.panelOpen); } });
             add_event_listener(c.querySelector("#sam_btn_close"), "click", () => togglePanel(false));
+			const themeBtn = c.querySelector("#sam_btn_theme");
+            const applyTheme = (theme) => {
+                const isLight = theme === 'light';
+                c.setAttribute('data-theme', isLight ? 'light' : 'dark');
+                if (themeBtn) themeBtn.textContent = isLight ? '🌙 深色' : '☀️ 浅色';
+            };
+            applyTheme(samSettings.ui_theme || 'dark');
+
+            add_event_listener(themeBtn, "click", () => {
+                const nextTheme = (samSettings.ui_theme === 'light') ? 'dark' : 'light';
+                samSettings.ui_theme = nextTheme;
+                applyTheme(nextTheme);
+                saveSamSettings();
+            });
+            add_event_listener(c.querySelector("#sam_btn_maximize"), "click", () => toggleMaximize());
             add_event_listener(c.querySelector("#sam_btn_refresh"), async () => { await loadContextData(true); renderTabContent(); toastr.info("数据已重载"); });
             
             c.querySelectorAll('.sam_tab').forEach(tab => {
@@ -2500,6 +2630,7 @@ $((() => {
                 function isInteractive(node) { return !!node && typeof node.closest === "function" && !!node.closest("button, input, select, textarea, label, a, .sam_toggle"); }
     
                 function onPointerDown(n) {
+                    if (UI_STATE.maximized) return; // 铺满网页时禁止拖动
                     if ("mouse" === n.pointerType && 0 !== n.button) return;
                     if (n.currentTarget === k.header && isInteractive(n.target)) return;
                     
@@ -2514,7 +2645,7 @@ $((() => {
                 }
     
                 function onPointerMove(t) {
-                    if (!dragState.active) return;
+                    if (!dragState.active || UI_STATE.maximized) return;
                     if (null !== dragState.pointerId && t.pointerId !== dragState.pointerId) return;
                     const dx = t.clientX - dragState.startX; const dy = t.clientY - dragState.startY;
                     if (Math.abs(dx) + Math.abs(dy) > 4) { dragState.moved = true; k.widget.dataset.dragging = "1"; }
@@ -2569,7 +2700,13 @@ $((() => {
             if (!buildWidgetHTML()) { logger.error("Icon failed to resurrect."); return; }
         }
 
-        loadSamSettings();
+		loadSamSettings();
+        if (k.widget) {
+            const isLight = samSettings.ui_theme === 'light';
+            k.widget.setAttribute('data-theme', isLight ? 'light' : 'dark');
+            const themeBtn = k.widget.querySelector("#sam_btn_theme");
+            if (themeBtn) themeBtn.textContent = isLight ? '🌙 深色' : '☀️ 浅色';
+        }
         samFunctions = await getFunctionsFromWI();
 
         if (forceRebuild) {
