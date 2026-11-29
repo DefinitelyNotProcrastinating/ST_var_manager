@@ -1861,6 +1861,8 @@ $((() => {
                 UI_STATE.maximizeRestoreRect = null;
             }
         }
+        const btn = k.widget.querySelector("#sam_btn_maximize");
+        if (btn) btn.textContent = UI_STATE.maximized ? "❐ 恢复" : "⛶ 全屏";
     }
 
     function escapeHtml(value) {
