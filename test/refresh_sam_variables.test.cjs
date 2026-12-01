@@ -19,7 +19,9 @@ function makeRuntime(chat, baseStatic = { gold: 1 }, options = {}) {
         loadWorldInfo: async () => ({ entries: { 0: { comment: '__SAM_base_data__', content: JSON.stringify(baseStatic) } } }),
         variables: { local: { get: key => localVariables[key] } },
         substituteParamsExtended: (template, values) => Object.entries(values).reduce(
-            (text, [key, value]) => text.replaceAll(`{{${key}}}`, value), template,
+            (text, [key, value]) => text.replace(new RegExp(`{{${key}}}`, 'gi'), () => (
+                typeof value === 'function' ? value() : value
+            )), template,
         ),
         ConnectionManagerRequestService: {
             sendRequest: options.sendRequest || (async () => '<JSONPatch>[]</JSONPatch>'),
@@ -56,7 +58,7 @@ function makeRuntime(chat, baseStatic = { gold: 1 }, options = {}) {
     };
     const injected = source.replace(
         '    const startup = () => { initSAM(); };',
-        '    window.__samTest = { dispatcher, queuePendingRefresh, regenerateLatestVariableUpdate, setState: state => { curr_state = state; }, setUpdateMode: mode => { samSettings.update_mode = mode; }, renderUpdateHtml: () => { k.contentArea = { innerHTML: "", firstElementChild: null }; UI_STATE.activeTab = "UPDATE"; renderTabContent(); return k.contentArea.innerHTML; }, enableIndependent: () => { go_flag = true; samSettings.update_mode = "independent"; samSettings.independent_update.connection_profile_id = "test-profile"; } };\n    const startup = () => { initSAM(); };',
+        '    window.__samTest = { dispatcher, queuePendingRefresh, regenerateLatestVariableUpdate, getSettings: () => samSettings, bindSummaryPanel: panel => { k.contentArea = { firstElementChild: panel }; UI_STATE.activeTab = "SUMMARY"; bindPanelEvents(); }, setState: state => { curr_state = state; }, setUpdateMode: mode => { samSettings.update_mode = mode; }, renderUpdateHtml: () => { k.contentArea = { innerHTML: "", firstElementChild: null }; UI_STATE.activeTab = "UPDATE"; renderTabContent(); return k.contentArea.innerHTML; }, enableIndependent: () => { go_flag = true; samSettings.update_mode = "independent"; samSettings.independent_update.connection_profile_id = "test-profile"; } };\n    const startup = () => { initSAM(); };',
     );
     assert.notEqual(injected, source, 'test hook insertion point must exist');
     vm.runInNewContext(injected, {
@@ -67,9 +69,10 @@ function makeRuntime(chat, baseStatic = { gold: 1 }, options = {}) {
         tavern_events: {},
         _: lodash,
         $: () => {},
-        toastr: { warning() {}, error() {}, success() {} },
+        toastr: { warning() {}, error() {}, success() {}, info() {} },
         getWorldbook: async () => options.worldbookEntries ?? [{ name: '[update_rule] test', content: 'Update gold according to the reply.' }],
         eventEmit() {},
+        generateRaw: options.generateRaw,
         structuredClone,
         setTimeout,
         clearTimeout,
@@ -84,6 +87,64 @@ function makeRuntime(chat, baseStatic = { gold: 1 }, options = {}) {
     });
     return { sam: win.__samTest, localVariables, messageWrites, context };
 }
+
+test('L2 requests and Debug previews include the selected worldbook entries once', async t => {
+    const worldbookEntries = [
+        { name: '[important_setting] include', content: 'included-setting-body' },
+        { name: '[important_setting] [skip] exclude', content: 'excluded-setting-body' },
+        { name: 'ordinary', content: 'ordinary-setting-body' },
+    ];
+    const cases = [
+        { name: 'all with default template', mode: 'all', roles: ['user', 'user', 'user'] },
+        { name: 'selective with repeated macro', mode: 'selective', roles: ['user', null, null],
+            template: '{{WORLDBOOK_CONTENT}}\n{{worldbook_content}}\n{{chat_content}}' },
+        { name: 'selective without macro', mode: 'selective', roles: ['system', null, null],
+            template: '{{chat_content}}' },
+        { name: 'off with default template', mode: 'off', roles: [null, null, null] },
+    ];
+
+    for (const { name, mode, roles, template } of cases) {
+        await t.test(name, async () => {
+            const requests = [];
+            const runtime = makeRuntime([{ is_user: false, name: 'AI', mes: '原始消息' }], {}, {
+                worldbookEntries,
+                generateRaw: async ({ ordered_prompts }) => {
+                    requests.push(ordered_prompts);
+                    return '已总结';
+                },
+            });
+            runtime.sam.enableIndependent();
+            const settings = runtime.sam.getSettings();
+            Object.assign(settings.summary_worldbook, { mode, exclude_keywords: '[skip]' });
+            if (template) settings.summary_prompt = template;
+
+            const elements = new Map();
+            const panel = {
+                querySelector(selector) {
+                    if (!elements.has(selector)) elements.set(selector, { style: {}, closest: () => null });
+                    return elements.get(selector);
+                },
+                querySelectorAll: () => [],
+            };
+            runtime.sam.bindSummaryPanel(panel);
+            await panel.querySelector('#btn_show_summary_prompt').onclick();
+            assert.equal(requests.length, 0);
+            await panel.querySelector('#btn_run_summary').onclick();
+            assert.equal(requests.length, 1);
+            assert.equal(runtime.localVariables.SAM_data.summary_progress, 1);
+
+            const [messages] = requests;
+            for (const [index, { content }] of worldbookEntries.entries()) {
+                const expectedRole = roles[index];
+                const matchingMessages = Array.from(messages).filter(message => message.content.includes(content));
+                assert.deepEqual(matchingMessages.map(message => message.role), expectedRole ? [expectedRole] : []);
+                if (expectedRole) assert.equal(matchingMessages[0].content.split(content).length, 2);
+            }
+            assert.equal(panel.querySelector('#debug_prompt_area').value,
+                messages.map(message => `[${message.role.toUpperCase()}]\n${message.content}`).join('\n\n'));
+        });
+    }
+});
 
 test('broadcast rebuilds from latest checkpoint and replays later patch', async () => {
     const chat = [

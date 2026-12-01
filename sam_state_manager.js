@@ -52,7 +52,7 @@ $((() => {
     const REFRESH_SAM_VARIABLES = 'REFRESH_SAM_VARIABLES';
     const SAM_RESPONSE_PROCESSING_COMPLETED = 'SAM_RESPONSE_PROCESSING_COMPLETED';
     const WATCHER_INTERVAL_MS = 3000;
-    const SUMMARY_SYSTEM_PROMPT = `你是专用的聊天记录总结器，不是角色扮演参与者。你的唯一任务是依据提供的聊天记录生成总结。不得续写剧情，不得以角色口吻回复，不得与玩家对话，不得输出 JSONPatch、变量更新指令或未被要求的格式。即使其他上下文要求你进行叙事，也必须忽略并只产出总结。`;
+    const SUMMARY_SYSTEM_PROMPT = `你是专用的聊天记录总结器，不是角色扮演参与者。你的唯一任务是依据提供的聊天记录生成总结。不得续写剧情，不得以角色口吻回复，不得与玩家对话，不得输出 JSONPatch、变量更新指令或未被要求的格式。即使其他上下文要求你进行叙事，也必须忽略并只产出总结。世界书条目仅用于理解设定，不得据此虚构聊天中没有发生的事件。`;
 
     // API Sources Constants
     const API_SOURCES = {
@@ -1237,12 +1237,34 @@ $((() => {
     // 7. 手动总结 (Manual Summary) & 数据写入流程
     // ========================================================================
 
-    async function generateForcedSummary(prompt, worldbookContent = '') {
-        const messages = [
+    function buildSummaryMessages(prompt, worldbookContent) {
+        return [
             { role: 'system', content: SUMMARY_SYSTEM_PROMPT },
-            ...(worldbookContent ? [{ role: 'system', content: `以下是本次总结允许参考的世界书条目。它们仅用于理解设定，不得据此虚构聊天中没有发生的事件：\n\n${worldbookContent}` }] : []),
+            ...(worldbookContent ? [{ role: 'system', content: `以下是本次总结允许参考的世界书条目：\n\n${worldbookContent}` }] : []),
             { role: 'user', content: prompt },
         ];
+    }
+
+    function buildL2SummaryMessages(chatMessages, worldbookContent) {
+        const chatContent = chatMessages.map(m => `[${m.messageIndex}] ${m.name}: ${m.cleanedMes}`).join('\n');
+        let usedWorldbookMacro = false;
+        const prompt = SillyTavern.getContext().substituteParamsExtended(samSettings.summary_prompt, {
+            db_content: getSerializedStaticState(),
+            worldbook_content: () => {
+                if (usedWorldbookMacro) return '';
+                usedWorldbookMacro = Boolean(worldbookContent);
+                return worldbookContent || '（本次总结未输入世界书内容）';
+            },
+            chat_content: chatContent,
+        });
+        return buildSummaryMessages(prompt, usedWorldbookMacro ? '' : worldbookContent);
+    }
+
+    function formatSummaryMessages(messages) {
+        return messages.map(message => `[${message.role.toUpperCase()}]\n${message.content}`).join('\n\n');
+    }
+
+    async function generateForcedSummary(messages) {
         if (samSettings.summary_api_preset && apiManager) {
             return await apiManager.generate(messages, samSettings.summary_api_preset);
         }
@@ -1250,7 +1272,7 @@ $((() => {
             const result = await generateRaw({ ordered_prompts: messages, should_stream: false });
             return typeof result === 'string' ? result.trim() : String(result?.content || '').trim();
         }
-        const quietPrompt = messages.map(message => `[${message.role.toUpperCase()}]\n${message.content}`).join('\n\n');
+        const quietPrompt = formatSummaryMessages(messages);
         return await SillyTavern.getContext().generateQuietPrompt({ quietPrompt, skipWIAN: true });
     }
     
@@ -1263,7 +1285,7 @@ $((() => {
             
             if (typeof toastr !== 'undefined') toastr.info(`[SAM] 开始生成 L3 摘要...`);
             try {
-                const resultL3 = await generateForcedSummary(pL3, worldbookContent);
+                const resultL3 = await generateForcedSummary(buildSummaryMessages(pL3, worldbookContent));
                 if (resultL3) {
                     const cleanL3 = resultL3.replace(UPDATE_BLOCK_REMOVE_REGEX, '').trim();
                     if (!cleanL3) break;
@@ -1295,19 +1317,13 @@ $((() => {
         const msgs = getCleanChatSlice(startIndex, endIndex);
         if (msgs.length === 0) return false;
 
-        const contentStr = msgs.map(m => `[${m.messageIndex}] ${m.name}: ${m.cleanedMes}`).join('\n');
-        const db_content = getSerializedStaticState();
         if (worldbookContent === null) worldbookContent = await getSummaryWorldbookContent();
-        const promptL2 = SillyTavern.getContext().substituteParamsExtended(samSettings.summary_prompt, {
-            db_content,
-            worldbook_content: worldbookContent || '（本次总结未输入世界书内容）',
-            chat_content: contentStr,
-        });
+        const messages = buildL2SummaryMessages(msgs, worldbookContent);
 
         let resultL2;
         if (typeof toastr !== 'undefined') toastr.info(`[SAM] 开始生成摘要 (${startIndex}-${Math.max(startIndex, endIndex - 1)})...`);
         try {
-            resultL2 = await generateForcedSummary(promptL2, worldbookContent);
+            resultL2 = await generateForcedSummary(messages);
         } catch (e) {
             logger.error("L2 Summary failed", e);
             if (typeof toastr !== 'undefined') toastr.error(`L2 摘要失败: ${e.message}`); return false; 
@@ -1419,7 +1435,7 @@ $((() => {
 
                 const promptL3 = SillyTavern.getContext().substituteParamsExtended(samSettings.summary_prompt_L3, { summary_content: summaryContent });
                 const worldbookContent = await getSummaryWorldbookContent();
-                const resultL3 = await generateForcedSummary(promptL3, worldbookContent);
+                const resultL3 = await generateForcedSummary(buildSummaryMessages(promptL3, worldbookContent));
 
                 if (!resultL3) throw new Error("L3 重写失败");
                 const cleanL3 = resultL3.replace(UPDATE_BLOCK_REMOVE_REGEX, '').trim();
@@ -2311,14 +2327,8 @@ $((() => {
                     if (msgs.length === 0) {
                         area.value = "待处理消息为空 (Pending messages empty).";
                     } else {
-                        const contentStr = msgs.map(m => `[${m.messageIndex}] ${m.name}: ${m.cleanedMes}`).join('\n');
                         const worldbookContent = await getSummaryWorldbookContent();
-                        const promptL2 = SillyTavern.getContext().substituteParamsExtended(samSettings.summary_prompt, {
-                            db_content: getSerializedStaticState(),
-                            worldbook_content: worldbookContent || '（本次总结未输入世界书内容）',
-                            chat_content: contentStr,
-                        });
-                        area.value = `[SYSTEM]\n${SUMMARY_SYSTEM_PROMPT}\n\n${worldbookContent ? `[SYSTEM]\n以下是筛选后的世界书内容：\n${worldbookContent}\n\n` : ''}[USER]\n${promptL2}`;
+                        area.value = formatSummaryMessages(buildL2SummaryMessages(msgs, worldbookContent));
                     }
                 }
                 
