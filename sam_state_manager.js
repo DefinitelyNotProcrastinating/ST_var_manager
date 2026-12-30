@@ -162,6 +162,7 @@ $((() => {
     let isCheckpointing = false;
     let pendingRefresh = false;
     let prevState = null; 
+    let stopped = false;
     let generationWatcherId = null; 
     let current_run_is_dry = false;
     let go_flag = false;
@@ -186,6 +187,7 @@ $((() => {
 
     window[INSTANCE_KEY] = {
         stop: function () {
+            stopped = true;
             for (; cleanup_pool.length;) {
                 const cb = cleanup_pool.pop();
                 try { cb(); } catch(e){}
@@ -321,6 +323,13 @@ $((() => {
             if (chat[i] && !chat[i].is_user) { return i; }
         }
         return -1; 
+    }
+
+    function guardCurrentChat({ chat, chatId } = SillyTavern.getContext()) {
+        return () => {
+            const current = SillyTavern.getContext();
+            return !stopped && current.chat === chat && current.chatId === chatId;
+        };
     }
 
     function add_event_listener(elem, type, listener, options) {
@@ -1218,16 +1227,20 @@ $((() => {
         });
     }
 
+    async function buildCheckpointContent(mes, state) {
+        const narrative = mes.replace(CHECKPOINT_STRIP_REGEX, '').replace(OLD_STATE_REMOVE_REGEX, '').trim();
+        const stateString = await chunkedStringify(state);
+        return `${narrative}\n\n${OLD_START_MARKER}\n${stateString}\n${OLD_END_MARKER}`;
+    }
+
     async function persistSamStateToLatestMessage(targetGuard = null, onMessageWrite = null) {
         const chat = SillyTavern.getContext().chat;
         let lastAiIndex = findLastAiMessageAndIndex();
         if (lastAiIndex === -1) return;
 
         samData = normalizeSamState(samData);
-        let cleanNarrative = chat[lastAiIndex].mes.replace(CHECKPOINT_STRIP_REGEX, '').replace(OLD_STATE_REMOVE_REGEX, '').trim();
-        const stateString = await chunkedStringify(samData);
+        const finalContent = await buildCheckpointContent(chat[lastAiIndex].mes, samData);
         if (targetGuard && !targetGuard()) throw new Error('目标聊天或楼层已变化，停止写入检查点。');
-        const finalContent = `${cleanNarrative}\n\n${OLD_START_MARKER}\n${stateString}\n${OLD_END_MARKER}`;
         chat[lastAiIndex].mes = finalContent;
         if (onMessageWrite) onMessageWrite(finalContent);
         await setChatMessages([{ message_id: lastAiIndex, message: finalContent }]);
@@ -1772,18 +1785,44 @@ $((() => {
         if (isDispatching) return;
         isDispatching = true;
         while (event_queue.length > 0) {
-            const { event_id, args } = event_queue.shift();
-            try { 
-                    await dispatcher(event_id, ...args); 
-                } 
-                catch (error) { 
-                    logger.error(`Unhandled error during dispatch of ${event_id}:`, error); 
+            const { event_id, args, commit, resolve, reject } = event_queue.shift();
+            if (commit) {
+                await runPanelCommit(commit).then(resolve, reject);
+                continue;
+            }
+            try {
+                await dispatcher(event_id, ...args);
+            } catch (error) {
+                logger.error(`Unhandled error during dispatch of ${event_id}:`, error);
                 curr_state = STATES.IDLE;
             }
         }
         isDispatching = false;
         if (event_queue.length > 0) { 
             setTimeout(() => unified_dispatch_executor(), 10); 
+        }
+    }
+
+    // 手动提交与历史重建共用队列，避免已开始的刷新在提交后写回旧状态。
+    function queuePanelCommit(commit) {
+        return new Promise((resolve, reject) => {
+            event_queue.push({ commit, resolve, reject });
+            unified_dispatch_executor();
+        });
+    }
+
+    async function runPanelCommit(commit) {
+        if (curr_state !== STATES.IDLE || isProcessingState || isCheckpointing) {
+            throw new Error('SAM 正在处理其他任务，请稍后提交。');
+        }
+        curr_state = STATES.PROCESSING;
+        try {
+            updateUIStatus();
+            await commit();
+        } finally {
+            curr_state = STATES.IDLE;
+            updateUIStatus();
+            await flushPendingRefresh();
         }
     }
 
@@ -2104,7 +2143,7 @@ $((() => {
                         <div style="margin-bottom:10px;">
                           <div style="font-size:10px; color:#666; display:flex; justify-content:space-between;"><span>范围: ${s.index_begin}-${Math.max(s.index_begin, s.index_end - 1)}</span> <span class="sam_delete_icon" data-level="${level}" data-idx="${i}">×</span></div>
                           ${(level === 'L2' || level === 'L3') ? `<div style="display:flex; justify-content:flex-end; margin:6px 0;"><button class="sam_btn_small sam_rewrite_summary" data-level="${level}" data-idx="${i}">重写总结</button></div>` : ''}
-                          <textarea class="sam_textarea" data-level="${level}" data-idx="${i}" style="min-height:80px;">${s.content}</textarea>
+                          <textarea class="sam_textarea" data-level="${level}" data-idx="${i}" style="min-height:80px;">${escapeHtml(s.content)}</textarea>
                         </div>`).join('')}
                     </div>
                   `).join('')}
@@ -2188,7 +2227,7 @@ $((() => {
                     <label class="sam_label">当前状态 JSON (可直接编辑)</label>
                     <button class="sam_btn sam_btn_primary" id="btn_commit_data" ${!go_flag?'disabled':''}>提交数据更改</button>
                 </div>
-                <textarea class="sam_code_editor" id="data_json_area" ${!go_flag?'disabled':''}>${JSON.stringify(samData, null, 2)}</textarea>
+                <textarea class="sam_code_editor" id="data_json_area" ${!go_flag?'disabled':''}>${escapeHtml(JSON.stringify(samData, null, 2))}</textarea>
             </div>`;
         } else if (T === 'SETTINGS') {
             html = `<div>
@@ -2213,44 +2252,99 @@ $((() => {
         bindPanelEvents();
     }
   
+    function bindDataCommit(panel) {
+        const button = panel.querySelector('#btn_commit_data');
+        const editor = UI_STATE.activeTab === 'DATA' ? panel.querySelector('#data_json_area') : null;
+        const { chat } = SillyTavern.getContext();
+        const sameChat = guardCurrentChat();
+        const index = findLastAiMessageAndIndex();
+        const floor = chat[index];
+        const swipeId = floor?.swipe_id;
+        const matches = content => sameChat() && findLastAiMessageAndIndex() === index &&
+            chat[index] === floor && floor?.swipe_id === swipeId && floor?.mes === content;
+
+        async function save(text, edits, original) {
+            const changed = new Error('聊天、楼层或回复已变化，请重载数据后再提交。');
+            if (!matches(original)) throw changed;
+            const parsed = editor ? await parseJsonSafelyWithNormalization(text) : samData;
+            if (!isPlainObject(parsed)) throw new Error('状态必须是 JSON 对象。');
+            const draft = normalizeSamState(parsed);
+            for (const { level, idx, content } of edits) {
+                const item = draft.responseSummary[level]?.[idx];
+                if (item) item.content = content;
+            }
+
+            // 先生成检查点，再从同一份快照发布本地变量和楼层内容。
+            const content = floor ? await buildCheckpointContent(original, draft) : undefined;
+            if (!matches(original)) throw changed;
+            const previous = samData;
+            let previousLocal;
+            await updateVariablesWith(variables => {
+                if (!matches(original)) throw changed;
+                previousLocal = variables.SAM_data;
+                variables.SAM_data = goodCopy(draft);
+                return variables;
+            });
+            if (!matches(original)) throw changed;
+            samData = draft;
+            if (!floor) return;
+
+            floor.mes = content;
+            try {
+                await setChatMessages([{ message_id: index, message: content }]);
+            } catch (error) {
+                if (matches(content)) {
+                    floor.mes = original;
+                    if (floor.swipes?.[swipeId] === content) floor.swipes[swipeId] = original;
+                    samData = previous;
+                    await updateVariablesWith(variables => {
+                        if (matches(original) && _.isEqual(variables.SAM_data, draft)) {
+                            if (previousLocal === undefined) delete variables.SAM_data;
+                            else variables.SAM_data = previousLocal;
+                        }
+                        return variables;
+                    });
+                }
+                throw error;
+            }
+            if (!matches(content)) throw changed;
+        }
+
+        button.onclick = async () => {
+            if (button.disabled) return;
+            if (!go_flag) { toastr.error("缺少标识符，无法写入。"); return; }
+            if (curr_state !== STATES.IDLE || isCheckpointing) {
+                toastr.warning('SAM 正在处理其他任务，请稍后提交。');
+                return;
+            }
+            const original = floor?.mes;
+            const text = editor?.value;
+            const edits = Array.from(panel.querySelectorAll('.sam_summary_display textarea'), area => ({
+                level: area.dataset.level, idx: area.dataset.idx, content: area.value,
+            }));
+            button.disabled = true;
+            try {
+                await queuePanelCommit(() => save(text, edits, original));
+                if (!sameChat()) return;
+                // 等待队列时，较早的刷新可能已替换整个编辑面板。
+                if (UI_STATE.panelOpen && k.contentArea?.firstElementChild !== panel && ['DATA', 'SUMMARY'].includes(UI_STATE.activeTab)) {
+                    renderTabContent();
+                } else if (editor && editor.value === text) {
+                    editor.value = JSON.stringify(samData, null, 2);
+                }
+                toastr.success(floor ? '数据已更新至本地变量并写入最新回复' : '已更新本地变量。当前没有 AI 回复，未写入检查点。');
+            } catch (error) {
+                if (sameChat()) toastr.error(`JSON 解析或提交失败：${escapeHtml(error.message)}`);
+            } finally {
+                button.disabled = false;
+            }
+        };
+    }
+
     function bindPanelEvents() {
         const C = k.contentArea.firstElementChild;
         if (!C) return;
         const T = UI_STATE.activeTab;
-
-        const commitDataFromUI = async () => {
-            if (!go_flag) { toastr.error("缺少标识符，无法写入。"); return; }
-            try {
-                const text = C.querySelector('#data_json_area')?.value;
-                if(text) {
-                    samData = normalizeSamState(await parseJsonSafelyWithNormalization(text));
-                }
-                
-                C.querySelectorAll('.sam_summary_display textarea').forEach(area => {
-                    const {level, idx} = area.dataset;
-                    if (samData.responseSummary[level]?.[idx]) { samData.responseSummary[level][idx].content = area.value; }
-                });
-
-                samData = normalizeSamState(samData);
-                await updateVariablesWith(variables => { _.set(variables, "SAM_data", goodCopy(samData)); return variables });
-                
-                const chat = SillyTavern.getContext().chat;
-                let lastAiIndex = findLastAiMessageAndIndex();
-                if (lastAiIndex !== -1) {
-                    const lastAiMessage = chat[lastAiIndex];
-                    let cleanNarrative = lastAiMessage.mes
-                        .replace(CHECKPOINT_STRIP_REGEX, '')
-                        .replace(OLD_STATE_REMOVE_REGEX, '')
-                        .trim();
-                    const stateString = await chunkedStringify(samData);
-                    const finalContent = `${cleanNarrative}\n\n${OLD_START_MARKER}\n${stateString}\n${OLD_END_MARKER}`;
-                    chat[lastAiIndex].mes = finalContent;
-                    await setChatMessages([{ message_id: lastAiIndex, message: finalContent }]);
-                }
-
-                toastr.success("数据已更新至本地变量并写入最新回复");
-            } catch(e) { toastr.error(`JSON解析或提交失败: ${e.message}`); }
-        };
 
         if (T === 'UPDATE') {
             const modeSelect = C.querySelector('#sam_update_mode');
@@ -2343,7 +2437,7 @@ $((() => {
             C.querySelectorAll('.sam_summary_display .sam_delete_icon').forEach(icon => {
                 icon.onclick = (e) => { const {level, idx} = e.target.dataset; samData.responseSummary[level].splice(idx, 1); renderTabContent(); };
             });
-            C.querySelector('#btn_commit_data').onclick = commitDataFromUI;
+            bindDataCommit(C);
         }
         else if (T === 'SETTINGS') {
             C.querySelector('#toggle_data').onclick = () => { samSettings.data_enable = !samSettings.data_enable; renderTabContent(); };
@@ -2374,7 +2468,7 @@ $((() => {
                 reader.readAsText(file);
             };
         }
-        else if (T === 'DATA') { C.querySelector('#btn_commit_data').onclick = commitDataFromUI; }
+        else if (T === 'DATA') { bindDataCommit(C); }
         else if (T === 'CONNECTIONS' || T === 'FUNCS' || T === 'REGEX') {
             const isFunc = T === 'FUNCS';
             const isRegex = T === 'REGEX';

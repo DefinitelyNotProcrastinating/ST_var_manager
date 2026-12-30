@@ -58,7 +58,21 @@ function makeRuntime(chat, baseStatic = { gold: 1 }, options = {}) {
     };
     const injected = source.replace(
         '    const startup = () => { initSAM(); };',
-        '    window.__samTest = { dispatcher, queuePendingRefresh, regenerateLatestVariableUpdate, getSettings: () => samSettings, bindSummaryPanel: panel => { k.contentArea = { firstElementChild: panel }; UI_STATE.activeTab = "SUMMARY"; bindPanelEvents(); }, setState: state => { curr_state = state; }, setUpdateMode: mode => { samSettings.update_mode = mode; }, renderUpdateHtml: () => { k.contentArea = { innerHTML: "", firstElementChild: null }; UI_STATE.activeTab = "UPDATE"; renderTabContent(); return k.contentArea.innerHTML; }, enableIndependent: () => { go_flag = true; samSettings.update_mode = "independent"; samSettings.independent_update.connection_profile_id = "test-profile"; } };\n    const startup = () => { initSAM(); };',
+        `    window.__samTest = {
+        dispatcher,
+        queuePendingRefresh,
+        regenerateLatestVariableUpdate,
+        getSettings: () => samSettings,
+        bindSummaryPanel: panel => { k.contentArea = { firstElementChild: panel }; UI_STATE.activeTab = "SUMMARY"; bindPanelEvents(); },
+        setState: state => { curr_state = state; },
+        setUpdateMode: mode => { samSettings.update_mode = mode; },
+        renderUpdateHtml: () => { k.contentArea = { innerHTML: "", firstElementChild: null }; UI_STATE.activeTab = "UPDATE"; renderTabContent(); return k.contentArea.innerHTML; },
+        enableIndependent: () => { go_flag = true; samSettings.update_mode = "independent"; samSettings.independent_update.connection_profile_id = "test-profile"; },
+        bindDataPanel: panel => { go_flag = true; k.contentArea = { firstElementChild: panel }; UI_STATE.activeTab = "DATA"; bindPanelEvents(); },
+        openDataPanel: container => { go_flag = true; k.contentArea = container; UI_STATE.activeTab = "DATA"; UI_STATE.panelOpen = true; renderTabContent(); },
+        requestRefresh: handlers.handleRefreshSamVariables,
+        serialize_db,
+    };\n    const startup = () => { initSAM(); };`,
     );
     assert.notEqual(injected, source, 'test hook insertion point must exist');
     vm.runInNewContext(injected, {
@@ -69,7 +83,7 @@ function makeRuntime(chat, baseStatic = { gold: 1 }, options = {}) {
         tavern_events: {},
         _: lodash,
         $: () => {},
-        toastr: { warning() {}, error() {}, success() {}, info() {} },
+        toastr: { warning() {}, error() {}, success() {}, info() {}, ...options.toastr },
         getWorldbook: async () => options.worldbookEntries ?? [{ name: '[update_rule] test', content: 'Update gold according to the reply.' }],
         eventEmit() {},
         generateRaw: options.generateRaw,
@@ -79,7 +93,11 @@ function makeRuntime(chat, baseStatic = { gold: 1 }, options = {}) {
         setInterval,
         clearInterval,
         console,
-        updateVariablesWith: async callback => callback(localVariables),
+        updateVariablesWith: async callback => {
+            const result = callback(localVariables);
+            if (options.afterVariables) await options.afterVariables();
+            return result;
+        },
         setChatMessages: async messages => {
             messageWrites.push(messages);
             if (options.failMessageWrite?.(messageWrites.length)) throw new Error('test message write failure');
@@ -144,6 +162,139 @@ test('L2 requests and Debug previews include the selected worldbook entries once
                 messages.map(message => `[${message.role.toUpperCase()}]\n${message.content}`).join('\n\n'));
         });
     }
+});
+
+function editData(sam, state) {
+    const button = {};
+    const area = { value: JSON.stringify(state) };
+    sam.bindDataPanel({
+        querySelector: selector => ({ '#btn_commit_data': button, '#data_json_area': area })[selector],
+        querySelectorAll: () => [],
+    });
+    return button;
+}
+
+test('one data panel save survives a refresh between variable and message writes', async () => {
+    const chat = [{ is_user: false, mes: '剧情\n<JSONPatch>[{"op":"inc","path":"/gold","value":3}]</JSONPatch>\n<SAMCheckpoint>{"static":{"gold":4}}</SAMCheckpoint>' }];
+    const successes = [];
+    let refresh = true;
+    const { sam, localVariables, messageWrites } = makeRuntime(chat, {}, {
+        afterVariables: () => {
+            if (!refresh) return;
+            refresh = false;
+            return sam.dispatcher('REFRESH_SAM_VARIABLES');
+        },
+        toastr: { success: message => successes.push(message) },
+    });
+    localVariables.otherScript = '保留';
+    const button = editData(sam, { static: { gold: 20 } });
+    await button.onclick();
+    assert.equal(successes.length, 1);
+    assert.equal(localVariables.SAM_data.static.gold, 20);
+    assert.equal(JSON.parse(sam.serialize_db()).gold, 20);
+    assert.equal(messageWrites.length, 1);
+    assert.match(chat[0].mes, /剧情\n<JSONPatch>/);
+    assert.doesNotMatch(chat[0].mes, /<SAMCheckpoint>/);
+    await sam.dispatcher('REFRESH_SAM_VARIABLES');
+    assert.equal(localVariables.SAM_data.static.gold, 20);
+    assert.equal(localVariables.otherScript, '保留');
+});
+
+test('data panel does not save a draft into a changed chat or swipe', async () => {
+    for (const changeChat of [true, false]) {
+        const chat = [{ is_user: false, mes: '原文', swipe_id: 0 }];
+        const successes = [];
+        const { sam, context, localVariables, messageWrites } = makeRuntime(chat, {}, {
+            toastr: { success: message => successes.push(message) },
+        });
+        const saving = editData(sam, { static: { gold: 20 } }).onclick();
+        if (changeChat) context.chat = [{ is_user: false, mes: '新聊天' }];
+        else chat[0].swipe_id++;
+        await saving;
+        assert.equal(successes.length, 0);
+        assert.equal(localVariables.SAM_data, undefined);
+        assert.equal(messageWrites.length, 0);
+        assert.equal(chat[0].mes, '原文');
+    }
+});
+
+test('data panel save waits for an earlier refresh and updates the visible editor', async () => {
+    let notifyStarted, release;
+    const started = new Promise(resolve => { notifyStarted = resolve; });
+    const waiting = new Promise(resolve => { release = resolve; });
+    const chat = [{ is_user: false, mes: '原文' }];
+    const { sam, localVariables, messageWrites } = makeRuntime(chat, { gold: 1 }, {
+        afterVariables: () => { notifyStarted(); return waiting; },
+    });
+    let button, editor;
+    const container = {
+        set innerHTML(html) {
+            button = {};
+            const encoded = html.match(/id="data_json_area"[^>]*>([\s\S]*?)<\/textarea>/)[1];
+            editor = { value: encoded.replaceAll('&quot;', '"') };
+            this.firstElementChild = {
+                querySelector: selector => ({ '#btn_commit_data': button, '#data_json_area': editor })[selector],
+                querySelectorAll: () => [],
+            };
+        },
+    };
+    sam.openDataPanel(container);
+    await sam.requestRefresh();
+    await started;
+    editor.value = '{"static":{"gold":20}}';
+    const saving = button.onclick();
+    await button.onclick();
+    release();
+    await saving;
+    assert.equal(messageWrites.length, 1);
+    assert.equal(localVariables.SAM_data.static.gold, 20);
+    assert.equal(JSON.parse(editor.value).static.gold, 20);
+});
+
+test('data panel does not leave a failed save in memory or in the message', async () => {
+    const chat = [{ is_user: false, mes: '原文' }];
+    const { sam, localVariables } = makeRuntime(chat, { gold: 1 }, { failMessageWrite: n => n === 1 });
+    await sam.dispatcher('REFRESH_SAM_VARIABLES');
+    const button = editData(sam, { static: { gold: 20 } });
+    await button.onclick();
+    assert.equal(chat[0].mes, '原文');
+    assert.equal(localVariables.SAM_data.static.gold, 1);
+    assert.equal(JSON.parse(sam.serialize_db()).gold, 1);
+    await button.onclick();
+    assert.equal(localVariables.SAM_data.static.gold, 20);
+});
+
+test('data panel rejects edits while busy and handles a chat without an AI reply', async () => {
+    const { sam, localVariables, messageWrites } = makeRuntime([{ is_user: true, mes: '开场' }]);
+    const button = editData(sam, { static: { gold: 20 } });
+    for (const state of ['AWAIT_GENERATION', 'PROCESSING', 'SUMMARIZING']) {
+        sam.setState(state);
+        await button.onclick();
+        assert.equal(localVariables.SAM_data, undefined);
+    }
+    sam.setState('IDLE');
+    await button.onclick();
+    assert.equal(localVariables.SAM_data.static.gold, 20);
+    assert.equal(messageWrites.length, 0);
+});
+
+test('summary edits use the same commit path without replacing static variables', async () => {
+    const chat = [{ is_user: false, mes: '原文' }];
+    const { sam, localVariables } = makeRuntime(chat);
+    const data = { static: { gold: 20 }, responseSummary: { L2: [{ content: '原摘要' }] }, summary_progress: 1 };
+    await editData(sam, data).onclick();
+    const button = {};
+    sam.bindSummaryPanel({
+        querySelector: selector => selector === '#btn_commit_data' ? button : { closest: () => null },
+        querySelectorAll: selector => selector === '.sam_summary_display textarea'
+            ? [{ dataset: { level: 'L2', idx: '0' }, value: '新摘要' }] : [],
+    });
+    await button.onclick();
+    await sam.dispatcher('REFRESH_SAM_VARIABLES');
+    assert.equal(localVariables.SAM_data.responseSummary.L2[0].content, '新摘要');
+    assert.equal(localVariables.SAM_data.summary_progress, 1);
+    assert.equal(localVariables.SAM_data.static.gold, 20);
+    assert.equal(chat[0].mes.match(/data_block_end/g).length, 1);
 });
 
 test('broadcast rebuilds from latest checkpoint and replays later patch', async () => {
